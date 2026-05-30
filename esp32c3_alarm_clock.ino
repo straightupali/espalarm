@@ -19,6 +19,7 @@
 
 #include <WiFi.h>
 #include <WebServer.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <time.h>
 
@@ -116,6 +117,7 @@ struct Schedule {
   uint8_t wakeHour, wakeMinute;
   bool    wakeEnabled;
   uint8_t wakeRingtone;
+  uint8_t wakeSnooze;   // 1–15 minutes, 0=off
 };
 Schedule schedule;
 
@@ -147,9 +149,21 @@ void doDismiss() {
   clapCount = 0; inClapWindow = false; stopBuzzer();
 }
 void doSnooze() {
-  if (ringIdx < 0 || alarms[ringIdx].snooze == 0) return;
+  int snoozeMin = 0;
+  if (ringIdx >= 0) {
+    // Regular alarm
+    if (alarms[ringIdx].snooze == 0) return;
+    snoozeMin = alarms[ringIdx].snooze;
+  } else if (ringIdx == -2) {
+    // Wake reminder
+    if (schedule.wakeSnooze == 0) return;
+    snoozeMin = schedule.wakeSnooze;
+  } else {
+    // Sleep reminder — no snooze
+    return;
+  }
   isSnoozed = true; isRinging = false;
-  int sm = curMin + alarms[ringIdx].snooze;
+  int sm = curMin + snoozeMin;
   snoozeHour = (curHour + sm/60) % 24; snoozeMinute = sm % 60;
   stopBuzzer();
 }
@@ -166,6 +180,7 @@ void pollMic() {
   if (inClapWindow && now - windowStart > CLAP_WINDOW_MS) {
     if      (clapCount == CLAPS_DISMISS) doDismiss();
     else if (clapCount == CLAPS_SNOOZE)  doSnooze();
+    // Reset window so user can keep trying — buzzer continues until dismissed
     clapCount = 0; inClapWindow = false;
   }
 }
@@ -212,6 +227,7 @@ void saveSchedule() {
   prefs.putUChar("wm",  schedule.wakeMinute);   yield();
   prefs.putBool ("we",  schedule.wakeEnabled);  yield();
   prefs.putUChar("wrt", schedule.wakeRingtone); yield();
+  prefs.putUChar("wsn", schedule.wakeSnooze);   yield();
   prefs.end(); yield();
 }
 void loadSchedule() {
@@ -224,6 +240,7 @@ void loadSchedule() {
   schedule.wakeMinute    = prefs.getUChar("wm",   0);
   schedule.wakeEnabled   = prefs.getBool ("we", false);
   schedule.wakeRingtone  = prefs.getUChar("wrt",  0);
+  schedule.wakeSnooze    = prefs.getUChar("wsn",  5);
   prefs.end();
 }
 
@@ -234,9 +251,15 @@ void checkAlarms() {
     isSnoozed=false; isRinging=true;
     startTone(alarms[ringIdx].ringtone); return;
   }
-  if (schedule.sleepEnabled && schedule.sleepHour==curHour && schedule.sleepMinute==curMin && curSec==0) {
-    isRinging=true; ringIdx=-1; clapCount=0; inClapWindow=false;
-    startTone(schedule.sleepRingtone); return;
+  // Fire sleep reminder 20 minutes BEFORE bedtime
+  {
+    int warnH = schedule.sleepHour;
+    int warnM = schedule.sleepMinute - 20;
+    if (warnM < 0) { warnM += 60; warnH = (warnH - 1 + 24) % 24; }
+    if (schedule.sleepEnabled && warnH==curHour && warnM==curMin && curSec==0) {
+      isRinging=true; ringIdx=-1; clapCount=0; inClapWindow=false;
+      startTone(schedule.sleepRingtone); return;
+    }
   }
   if (schedule.wakeEnabled && schedule.wakeHour==curHour && schedule.wakeMinute==curMin && curSec==0) {
     isRinging=true; ringIdx=-2; clapCount=0; inClapWindow=false;
@@ -260,10 +283,17 @@ void setupWiFi() {
   WiFi.begin(STA_SSID, STA_PASS);
   int tries=0;
   while (WiFi.status()!=WL_CONNECTED && tries<40) { delay(500); tries++; yield(); }
-  if (WiFi.status()==WL_CONNECTED)
+  if (WiFi.status()==WL_CONNECTED) {
     Serial.println("[STA] Connected: "+WiFi.localIP().toString());
-  else
+    if (MDNS.begin("alarm")) {
+      MDNS.addService("http", "tcp", 80);
+      Serial.println("[mDNS] Reachable at: http://alarm.local");
+    } else {
+      Serial.println("[mDNS] Failed to start");
+    }
+  } else {
     Serial.println("[STA] Failed — portal only");
+  }
 }
 
 bool syncNTP() {
@@ -282,527 +312,7 @@ bool syncNTP() {
 //  STATIC HTML — stored in flash, served once
 //  JS fetches /api/state every 5s and updates DOM
 // ════════════════════════════════════════════════════════
-const char HTML_PAGE[] PROGMEM = R"=====(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Clock</title>
-<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@200;300;400;500;600&display=swap" rel="stylesheet">
-<style>
-:root{
-  --bg:#0a0a0f;--s1:#13131a;--s2:#1c1c26;--s3:#242430;
-  --b1:rgba(255,255,255,0.07);--b2:rgba(255,255,255,0.12);
-  --t1:#f0f0f5;--t2:#8e8ea0;--t3:#5a5a70;
-  --acc:#6e6aff;--acc2:#a78bfa;
-  --green:#34c759;--red:#ff453a;
-  --sleep:#3d6b8e;--wake:#8e6b3d;
-  --r:16px;--rs:10px;
-}
-*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html{background:var(--bg)}
-body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--t1);min-height:100vh;padding-bottom:48px}
-
-/* Header */
-.hdr{background:linear-gradient(180deg,#0d0d18 0%,var(--bg) 100%);
-     padding:52px 24px 32px;text-align:center;position:relative;
-     border-bottom:1px solid var(--b1)}
-.hdr::before{content:'';position:absolute;inset:0;pointer-events:none;
-  background:radial-gradient(ellipse 60% 50% at 50% 0%,rgba(110,106,255,.12) 0%,transparent 70%)}
-.clock{font-size:80px;font-weight:200;letter-spacing:-3px;
-       font-variant-numeric:tabular-nums;line-height:1;position:relative}
-.clock-period{font-size:18px;font-weight:300;color:var(--t3);
-              letter-spacing:1px;text-transform:uppercase;margin-left:6px;vertical-align:middle}
-.sync-pill{display:inline-flex;align-items:center;gap:6px;margin-top:14px;
-           background:var(--s2);border:1px solid var(--b1);border-radius:20px;
-           padding:5px 12px;font-size:11px;color:var(--t2);letter-spacing:.5px}
-.dot{width:6px;height:6px;border-radius:50%;display:inline-block}
-.dot-g{background:var(--green);box-shadow:0 0 6px var(--green)}
-.dot-x{background:var(--t3)}
-
-/* Container */
-.wrap{max-width:420px;margin:0 auto;padding:24px 16px 0}
-
-/* Section label */
-.sec{font-size:11px;font-weight:600;letter-spacing:1.5px;text-transform:uppercase;
-     color:var(--t3);margin:28px 0 12px 2px}
-
-/* Cards */
-.card{background:var(--s1);border:1px solid var(--b1);border-radius:var(--r);
-      overflow:hidden;margin-bottom:10px}
-.crow{display:flex;align-items:center;justify-content:space-between;
-      padding:15px 18px;border-bottom:1px solid var(--b1)}
-.crow:last-child{border-bottom:none}
-.crow-label{font-size:15px;color:var(--t1)}
-.crow-sub{font-size:12px;color:var(--t3);margin-top:2px}
-
-/* Schedule hero grid */
-.sgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
-.scard{border-radius:var(--r);padding:20px 16px;border:1px solid var(--b1);
-       position:relative;overflow:hidden;text-align:center}
-.scard-sleep{background:linear-gradient(135deg,#0f1f2e,#0a0a14)}
-.scard-wake {background:linear-gradient(135deg,#1f180a,#0a0a14)}
-.scard-icon{font-size:24px;margin-bottom:8px;display:block}
-.scard-title{font-size:11px;font-weight:600;letter-spacing:1px;text-transform:uppercase;color:var(--t3);margin-bottom:6px}
-.scard-time{font-size:28px;font-weight:200;letter-spacing:-1px;font-variant-numeric:tabular-nums}
-.sbadge{display:inline-block;margin-top:8px;font-size:10px;font-weight:600;
-        letter-spacing:.5px;text-transform:uppercase;padding:3px 8px;border-radius:20px}
-.bon{background:rgba(52,199,89,.15);color:var(--green);border:1px solid rgba(52,199,89,.2)}
-.boff{background:var(--s2);color:var(--t3);border:1px solid var(--b1)}
-
-/* Form elements */
-.fl{display:block;font-size:11px;font-weight:600;letter-spacing:1px;
-    text-transform:uppercase;color:var(--t3);margin-bottom:7px}
-.ti{background:var(--s3);border:1.5px solid var(--b2);border-radius:var(--rs);
-    color:var(--t1);font-size:20px;font-weight:300;letter-spacing:2px;
-    padding:12px 14px;width:100%;outline:none;text-align:center;
-    font-family:'DM Sans',sans-serif;font-variant-numeric:tabular-nums;transition:border .2s}
-.ti:focus{border-color:var(--acc)}
-.ti::-webkit-calendar-picker-indicator{filter:invert(1) opacity(.3)}
-.sel{background:var(--s3);border:1.5px solid var(--b2);border-radius:var(--rs);
-     color:var(--t1);font-size:13px;padding:11px 12px;width:100%;
-     outline:none;cursor:pointer;font-family:'DM Sans',sans-serif;transition:border .2s}
-.sel:focus{border-color:var(--acc)}
-.asel{background:var(--s2);border:1.5px solid var(--b2);border-radius:var(--rs);
-      color:var(--t1);font-size:14px;padding:13px 40px 13px 16px;width:100%;
-      outline:none;cursor:pointer;font-family:'DM Sans',sans-serif;
-      appearance:none;
-      background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%23555570' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
-      background-repeat:no-repeat;background-position:right 14px center}
-
-/* Toggle */
-.tog{position:relative;display:inline-block;width:50px;height:30px;flex-shrink:0}
-.tog input{opacity:0;width:0;height:0}
-.tslider{position:absolute;cursor:pointer;inset:0;background:var(--s3);
-         border-radius:30px;border:1px solid var(--b2);transition:.25s}
-.tslider:before{position:absolute;content:"";height:22px;width:22px;left:3px;bottom:3px;
-                background:#fff;border-radius:50%;transition:.25s;box-shadow:0 1px 4px rgba(0,0,0,.4)}
-input:checked+.tslider{background:var(--acc);border-color:var(--acc)}
-input:checked+.tslider:before{transform:translateX(20px)}
-
-/* Editor */
-.editor{background:var(--s1);border:1px solid var(--b1);border-radius:var(--r);padding:20px;margin-bottom:10px}
-.edh{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
-.edt{font-size:15px;font-weight:500}
-.eds{font-size:12px;color:var(--t3)}
-.frow{display:flex;gap:12px;margin-bottom:16px}
-.f{flex:1}
-.pad{padding:18px 18px 0}
-.padb{padding:16px 18px 0}
-.center{text-align:center}
-.mxauto{max-width:180px;margin:0 auto}
-.mb10{margin-bottom:10px}
-.mb16{margin-bottom:16px}
-
-/* Buttons */
-.btn-p{width:100%;padding:15px;background:var(--acc);color:#fff;border:none;
-       border-radius:var(--rs);font-size:15px;font-weight:500;cursor:pointer;
-       font-family:'DM Sans',sans-serif;transition:opacity .15s,transform .1s;margin-top:4px}
-.btn-p:active{opacity:.8;transform:scale(.99)}
-.btn-p:disabled{opacity:.4;cursor:default}
-.btn-g{width:100%;padding:14px;background:transparent;color:var(--red);
-       border:1px solid rgba(255,69,58,.2);border-radius:var(--rs);
-       font-size:14px;cursor:pointer;font-family:'DM Sans',sans-serif;
-       margin-top:10px;transition:background .15s}
-.btn-g:active{background:rgba(255,69,58,.08)}
-.btn-s{width:100%;padding:14px;background:var(--s2);color:var(--t2);
-       border:1px solid var(--b1);border-radius:var(--rs);font-size:14px;
-       cursor:pointer;font-family:'DM Sans',sans-serif;margin-top:10px;transition:background .15s}
-.btn-s:active{background:var(--s3)}
-
-/* Toast */
-.toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(80px);
-       background:var(--s2);border:1px solid var(--b2);border-radius:20px;
-       padding:10px 20px;font-size:13px;color:var(--t2);
-       transition:transform .3s cubic-bezier(.34,1.56,.64,1),opacity .3s;
-       opacity:0;pointer-events:none;white-space:nowrap;z-index:200}
-.toast.show{transform:translateX(-50%) translateY(0);opacity:1}
-
-/* Ringing overlay */
-.ring-ov{position:fixed;inset:0;z-index:100;background:rgba(10,10,15,.92);
-         backdrop-filter:blur(20px);display:flex;align-items:center;
-         justify-content:center;animation:fi .3s ease}
-@keyframes fi{from{opacity:0}to{opacity:1}}
-.ring-modal{width:calc(100% - 40px);max-width:360px;background:var(--s1);
-            border:1px solid var(--b2);border-radius:28px;padding:36px 28px 28px;
-            text-align:center;animation:su .35s cubic-bezier(.34,1.56,.64,1)}
-@keyframes su{from{transform:translateY(40px) scale(.95);opacity:0}to{transform:none;opacity:1}}
-.ring-icon{font-size:48px;margin-bottom:16px;display:block;
-           animation:ra 1s ease-in-out infinite}
-@keyframes ra{0%,100%{transform:rotate(-12deg)}50%{transform:rotate(12deg)}}
-.ring-type{font-size:11px;font-weight:600;letter-spacing:2px;text-transform:uppercase;
-           color:var(--t3);margin-bottom:8px}
-.ring-time{font-size:52px;font-weight:200;letter-spacing:-2px;
-           font-variant-numeric:tabular-nums;margin-bottom:4px}
-.ring-desc{font-size:13px;color:var(--t3);margin-bottom:10px}
-.ring-clap{font-size:11px;color:var(--t3);margin-bottom:28px;
-           background:var(--s2);border-radius:8px;padding:8px 14px;
-           border:1px solid var(--b1);display:inline-block}
-.ring-acts{display:flex;gap:10px}
-.r-dis{flex:1;padding:16px;background:var(--s2);color:var(--t1);
-       border:1px solid var(--b2);border-radius:14px;font-size:15px;
-       font-weight:500;font-family:'DM Sans',sans-serif;cursor:pointer;transition:background .15s}
-.r-dis:active{background:var(--s3)}
-.r-snz{flex:1;padding:16px;background:var(--acc);color:#fff;border:none;
-       border-radius:14px;font-size:15px;font-weight:500;
-       font-family:'DM Sans',sans-serif;cursor:pointer;transition:opacity .15s}
-.r-snz:active{opacity:.8}
-.hidden{display:none}
-</style>
-</head>
-<body>
-
-<!-- Ringing overlay (hidden by default, shown via JS) -->
-<div class="ring-ov hidden" id="ringOv">
-  <div class="ring-modal">
-    <span class="ring-icon" id="ringIcon">⏰</span>
-    <div class="ring-type" id="ringType">Alarm</div>
-    <div class="ring-time" id="ringTime">00:00</div>
-    <div class="ring-desc" id="ringDesc"></div>
-    <div class="ring-clap" id="ringClap">👏 ×3 dismiss</div>
-    <div class="ring-acts">
-      <button class="r-dis" onclick="apiPost('/api/dismiss')">Dismiss</button>
-      <button class="r-snz hidden" id="snzBtn" onclick="apiPost('/api/snooze')">Snooze</button>
-    </div>
-  </div>
-</div>
-
-<!-- Toast -->
-<div class="toast" id="toast"></div>
-
-<!-- Header -->
-<div class="hdr">
-  <div class="clock">
-    <span id="clockH">--</span><span style="opacity:.3">:</span><span id="clockM">--</span>
-    <span class="clock-period" id="clockP">--</span>
-  </div>
-  <div class="sync-pill">
-    <span class="dot" id="syncDot"></span>
-    <span id="syncTxt">Checking...</span>
-  </div>
-</div>
-
-<div class="wrap">
-
-  <!-- ══ SLEEP SCHEDULE ══ -->
-  <div class="sec">Sleep Schedule</div>
-
-  <!-- Hero cards -->
-  <div class="sgrid">
-    <div class="scard scard-sleep">
-      <span class="scard-icon">🌙</span>
-      <div class="scard-title">Bedtime</div>
-      <div class="scard-time" id="sh-disp">--:--</div>
-      <div class="sbadge boff" id="sh-badge">Off</div>
-    </div>
-    <div class="scard scard-wake">
-      <span class="scard-icon">☀️</span>
-      <div class="scard-title">Wake Up</div>
-      <div class="scard-time" id="wh-disp">--:--</div>
-      <div class="sbadge boff" id="wh-badge">Off</div>
-    </div>
-  </div>
-
-  <!-- Schedule editor -->
-  <div class="card">
-    <!-- Bedtime -->
-    <div class="pad center mb16">
-      <label class="fl">🌙 &nbsp;Bedtime</label>
-      <input class="ti mxauto mb10" style="display:block" type="time" id="sleeptime">
-      <select class="sel mxauto" id="sleepringtone"></select>
-    </div>
-    <div class="crow">
-      <span class="crow-label">Enable Bedtime</span>
-      <label class="tog"><input type="checkbox" id="sleepenabled"><span class="tslider"></span></label>
-    </div>
-    <!-- Divider -->
-    <div style="height:1px;background:var(--b1);margin:0 18px"></div>
-    <!-- Wake -->
-    <div class="padb center mb16">
-      <label class="fl">☀️ &nbsp;Wake Up</label>
-      <input class="ti mxauto mb10" style="display:block" type="time" id="waketime">
-      <select class="sel mxauto" id="wakeringtone"></select>
-    </div>
-    <div class="crow">
-      <span class="crow-label">Enable Wake Up</span>
-      <label class="tog"><input type="checkbox" id="wakeenabled"><span class="tslider"></span></label>
-    </div>
-  </div>
-  <button class="btn-p" onclick="saveSchedule()">Save Schedule</button>
-
-  <!-- ══ ALARMS ══ -->
-  <div class="sec">Alarms</div>
-
-  <!-- Alarm selector -->
-  <div class="card" style="padding:14px 16px">
-    <label class="fl">Select Alarm</label>
-    <select class="asel" id="alarmSel" onchange="loadAlarmEditor(true)"></select>
-  </div>
-
-  <!-- Active alarms strip -->
-  <div class="card" id="activeStrip"></div>
-
-  <!-- Alarm editor -->
-  <div class="editor">
-    <div class="edh">
-      <div><div class="edt" id="edTitle">Alarm 1</div><div class="eds" id="edSub"></div></div>
-      <label class="tog"><input type="checkbox" id="aEnabled"><span class="tslider"></span></label>
-    </div>
-    <div style="margin-bottom:16px">
-      <label class="fl">Time</label>
-      <input class="ti" type="time" id="aTime">
-    </div>
-    <div class="frow">
-      <div class="f"><label class="fl">Ringtone</label><select class="sel" id="aRingtone"></select></div>
-      <div class="f"><label class="fl">Snooze</label>
-        <select class="sel" id="aSnooze">
-          <option value="0">Off</option>
-          <option value="5">5 min</option>
-          <option value="10">10 min</option>
-          <option value="15">15 min</option>
-        </select>
-      </div>
-    </div>
-  </div>
-  <button class="btn-p" onclick="saveAlarm()">Save Alarm</button>
-  <button class="btn-g" onclick="disableAll()">Disable All Alarms</button>
-
-</div><!-- end wrap -->
-
-<script>
-// ── Ringtone names (must match firmware) ─────────────────
-const RT = ["Heartbeat","Double Beep","Triple Beep","SOS",
-            "Fast Pulse","Slow Pulse","Rising Urgency","Doorbell"];
-
-// ── State ────────────────────────────────────────────────
-let state = {};
-let currentAlarm = 0;
-
-// ── Init ─────────────────────────────────────────────────
-// Track user interaction — suppress field updates while user is editing
-let userActive = false;
-let userActiveTimer = null;
-
-function markUserActive() {
-  userActive = true;
-  clearTimeout(userActiveTimer);
-  // Reset after 10 seconds of no interaction
-  userActiveTimer = setTimeout(() => { userActive = false; }, 10000);
-}
-
-window.onload = () => {
-  // Populate ringtone selects
-  ['aRingtone','sleepringtone','wakeringtone'].forEach(id => {
-    const s = document.getElementById(id);
-    RT.forEach((n,i) => s.innerHTML += `<option value="${i}">${n}</option>`);
-  });
-  // Populate alarm selector
-  const as = document.getElementById('alarmSel');
-  for (let i=0; i<10; i++) as.innerHTML += `<option value="${i}">Alarm ${i+1}</option>`;
-
-  // Mark user active on any interaction with form fields
-  document.querySelectorAll('input, select, button').forEach(el => {
-    el.addEventListener('mousedown', markUserActive);
-    el.addEventListener('touchstart', markUserActive);
-    el.addEventListener('focus', markUserActive);
-    el.addEventListener('change', markUserActive);
-  });
-
-  fetchState();
-  setInterval(fetchState, 5000);
-};
-
-// ── Fetch state from ESP32 ───────────────────────────────
-function fetchState() {
-  fetch('/api/state')
-    .then(r => {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    })
-    .then(s => {
-      state = s;
-      applyState();
-    })
-    .catch(e => {
-      console.error('fetchState failed:', e);
-    });
-}
-
-// ── Apply state to DOM ───────────────────────────────────
-function applyState() {
-  // Clock
-  const h = state.hour, m = state.min;
-  const h12 = h % 12 || 12;
-  document.getElementById('clockH').textContent = String(h12).padStart(2,'0');
-  document.getElementById('clockM').textContent = String(m).padStart(2,'0');
-  document.getElementById('clockP').textContent = h < 12 ? 'AM' : 'PM';
-
-  // Sync
-  const sd = document.getElementById('syncDot');
-  sd.className = 'dot ' + (state.synced ? 'dot-g' : 'dot-x');
-  document.getElementById('syncTxt').textContent = state.synced ? 'NTP synced' : 'No sync';
-
-  // Schedule hero cards
-  document.getElementById('sh-disp').textContent = fmt(state.schedule.sleepHour, state.schedule.sleepMin);
-  document.getElementById('wh-disp').textContent = fmt(state.schedule.wakeHour,  state.schedule.wakeMin);
-  setBadge('sh-badge', state.schedule.sleepOn);
-  setBadge('wh-badge', state.schedule.wakeOn);
-
-  // Only update schedule/alarm fields when user is NOT interacting
-  // userActive is set on any input event and cleared after 10 seconds of inactivity
-  if (!userActive) {
-    document.getElementById('sleeptime').value      = fmt(state.schedule.sleepHour, state.schedule.sleepMin);
-    document.getElementById('waketime').value       = fmt(state.schedule.wakeHour,  state.schedule.wakeMin);
-    document.getElementById('sleepenabled').checked = state.schedule.sleepOn;
-    document.getElementById('wakeenabled').checked  = state.schedule.wakeOn;
-    document.getElementById('sleepringtone').value  = state.schedule.sleepRt;
-    document.getElementById('wakeringtone').value   = state.schedule.wakeRt;
-  }
-
-  // Alarm selector labels
-  const as = document.getElementById('alarmSel');
-  state.alarms.forEach((a,i) => {
-    as.options[i].text = `Alarm ${i+1}  ·  ${fmt(a.hour,a.min)}  —  ${a.on ? 'On' : 'Off'}`;
-  });
-
-  // Active alarms strip
-  const strip = document.getElementById('activeStrip');
-  strip.innerHTML = '';
-  let any = false;
-  state.alarms.forEach((a,i) => {
-    if (!a.on) return; any = true;
-    strip.innerHTML += `
-      <div class="crow">
-        <div><div class="crow-label">${fmt(a.hour,a.min)}</div>
-             <div class="crow-sub">Alarm ${i+1} · ${RT[a.rt]}</div></div>
-        <span class="sbadge bon">On</span>
-      </div>`;
-  });
-  if (!any) strip.innerHTML = '<div class="crow"><div class="crow-sub" style="padding:4px 0">No alarms active</div></div>';
-
-  // Alarm editor
-  loadAlarmEditor();
-
-  // Ringing overlay
-  const ov = document.getElementById('ringOv');
-  if (state.ringing) {
-    ov.classList.remove('hidden');
-    const ri = state.ringIdx;
-    let icon='⏰', type='', time='', desc='', canSnooze=false, snoozeMin=0;
-    if (ri === -1) {
-      icon='🌙'; type='Bedtime'; time=fmt(state.schedule.sleepHour,state.schedule.sleepMin);
-      desc='Time to wind down';
-    } else if (ri === -2) {
-      icon='☀️'; type='Wake Up'; time=fmt(state.schedule.wakeHour,state.schedule.wakeMin);
-      desc='Good morning';
-    } else {
-      const a = state.alarms[ri];
-      icon='⏰'; type=`Alarm ${ri+1}`; time=fmt(a.hour,a.min);
-      desc=RT[a.rt]; canSnooze=(a.snooze>0); snoozeMin=a.snooze;
-    }
-    document.getElementById('ringIcon').textContent = icon;
-    document.getElementById('ringType').textContent = type;
-    document.getElementById('ringTime').textContent = time;
-    document.getElementById('ringDesc').textContent = desc;
-    const cb = document.getElementById('ringClap');
-    cb.textContent = canSnooze ? '👏 ×3 dismiss  ·  👏 ×5 snooze' : '👏 ×3 dismiss';
-    const sb = document.getElementById('snzBtn');
-    if (canSnooze) { sb.classList.remove('hidden'); sb.textContent = `Snooze ${snoozeMin}m`; }
-    else sb.classList.add('hidden');
-  } else {
-    ov.classList.add('hidden');
-  }
-}
-
-function loadAlarmEditor(force) {
-  const i = parseInt(document.getElementById('alarmSel').value);
-  currentAlarm = i;
-  if (!state.alarms) return;
-  const a = state.alarms[i];
-  document.getElementById('edTitle').textContent = `Alarm ${i+1}`;
-  document.getElementById('edSub').textContent   = RT[a.rt];
-  // Only overwrite editor fields if user is not touching them (or forced by selector change)
-  if (force || !userActive) {
-    document.getElementById('aEnabled').checked = a.on;
-    document.getElementById('aTime').value      = fmt(a.hour, a.min);
-    document.getElementById('aRingtone').value  = a.rt;
-    document.getElementById('aSnooze').value    = a.snooze;
-  }
-}
-
-// ── Helpers ──────────────────────────────────────────────
-function fmt(h, m) {
-  return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0');
-}
-function setBadge(id, on) {
-  const el = document.getElementById(id);
-  el.textContent = on ? 'Active' : 'Off';
-  el.className   = 'sbadge ' + (on ? 'bon' : 'boff');
-}
-function showToast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg; t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2500);
-}
-
-// ── API calls ────────────────────────────────────────────
-function apiPost(url, body={}) {
-  return fetch(url, {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify(body)
-  }).then(r => r.json()).then(r => {
-    if (r.ok) fetchState();
-    return r;
-  });
-}
-
-function saveSchedule() {
-  const t1 = document.getElementById('sleeptime').value;
-  const t2 = document.getElementById('waketime').value;
-  if (!t1 || !t2) { showToast('Please set both times'); return; }
-  const btn = event.target;
-  btn.disabled = true; btn.textContent = 'Saving...';
-  apiPost('/api/schedule', {
-    sleepH: parseInt(t1), sleepM: parseInt(t1.split(':')[1]),
-    sleepOn: document.getElementById('sleepenabled').checked,
-    sleepRt: parseInt(document.getElementById('sleepringtone').value),
-    wakeH:  parseInt(t2), wakeM:  parseInt(t2.split(':')[1]),
-    wakeOn: document.getElementById('wakeenabled').checked,
-    wakeRt: parseInt(document.getElementById('wakeringtone').value)
-  }).then(() => {
-    showToast('Schedule saved');
-    btn.disabled=false; btn.textContent='Save Schedule';
-  });
-}
-
-function saveAlarm() {
-  const t = document.getElementById('aTime').value;
-  if (!t) { showToast('Please set a time'); return; }
-  const btn = event.target;
-  btn.disabled=true; btn.textContent='Saving...';
-  apiPost('/api/alarm', {
-    idx:      currentAlarm,
-    hour:     parseInt(t),
-    min:      parseInt(t.split(':')[1]),
-    on:       document.getElementById('aEnabled').checked,
-    snooze:   parseInt(document.getElementById('aSnooze').value),
-    ringtone: parseInt(document.getElementById('aRingtone').value)
-  }).then(() => {
-    showToast('Alarm saved');
-    btn.disabled=false; btn.textContent='Save Alarm';
-  });
-}
-
-function disableAll() {
-  if (!confirm('Disable all 10 alarms?')) return;
-  apiPost('/api/disableall').then(() => showToast('All alarms disabled'));
-}
-</script>
-</body>
-</html>
-)=====";
+const char HTML_PAGE[] PROGMEM = R"=====(<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Clock</title><style>:root{--bg:#0a0a0f;--s1:#13131a;--s2:#1c1c26;--s3:#242430;--b1:rgba(255,255,255,0.07);--b2:rgba(255,255,255,0.12);--t1:#f0f0f5;--t2:#8e8ea0;--t3:#5a5a70;--acc:#6e6aff;--acc2:#a78bfa;--green:#34c759;--red:#ff453a;--sleep:#3d6b8e;--wake:#8e6b3d;--r:16px;--rs:10px}*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}html{background:var(--bg)}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--t1);min-height:100vh;padding-bottom:48px}.hdr{background:linear-gradient(180deg,#0d0d18 0%,var(--bg) 100%);padding:52px 24px 32px;text-align:center;position:relative;border-bottom:1px solid var(--b1)}.hdr::before{content:'';position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 60% 50% at 50% 0%,rgba(110,106,255,.12) 0%,transparent 70%)}.clock{font-size:80px;font-weight:200;letter-spacing:-3px;font-variant-numeric:tabular-nums;line-height:1;position:relative}.clock-period{font-size:18px;font-weight:300;color:var(--t3);letter-spacing:1px;text-transform:uppercase;margin-left:6px;vertical-align:middle}.sync-pill{display:inline-flex;align-items:center;gap:6px;margin-top:14px;background:var(--s2);border:1px solid var(--b1);border-radius:20px;padding:5px 12px;font-size:11px;color:var(--t2);letter-spacing:.5px}.dot{width:6px;height:6px;border-radius:50%;display:inline-block}.dot-g{background:var(--green);box-shadow:0 0 6px var(--green)}.dot-x{background:var(--t3)}.wrap{max-width:420px;margin:0 auto;padding:24px 16px 0}.sec{font-size:11px;font-weight:600;letter-spacing:1.5px;text-transform:uppercase;color:var(--t3);margin:28px 0 12px 2px}.card{background:var(--s1);border:1px solid var(--b1);border-radius:var(--r);overflow:hidden;margin-bottom:10px}.crow{display:flex;align-items:center;justify-content:space-between;padding:15px 18px;border-bottom:1px solid var(--b1)}.crow:last-child{border-bottom:none}.crow-label{font-size:15px;color:var(--t1)}.crow-sub{font-size:12px;color:var(--t3);margin-top:2px}.sgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}.scard{border-radius:var(--r);padding:20px 16px;border:1px solid var(--b1);position:relative;overflow:hidden;text-align:center}.scard-sleep{background:linear-gradient(135deg,#0f1f2e,#0a0a14)}.scard-wake{background:linear-gradient(135deg,#1f180a,#0a0a14)}.scard-icon{font-size:24px;margin-bottom:8px;display:block}.scard-title{font-size:11px;font-weight:600;letter-spacing:1px;text-transform:uppercase;color:var(--t3);margin-bottom:6px}.scard-time{font-size:28px;font-weight:200;letter-spacing:-1px;font-variant-numeric:tabular-nums}.sbadge{display:inline-block;margin-top:8px;font-size:10px;font-weight:600;letter-spacing:.5px;text-transform:uppercase;padding:3px 8px;border-radius:20px}.bon{background:rgba(52,199,89,.15);color:var(--green);border:1px solid rgba(52,199,89,.2)}.boff{background:var(--s2);color:var(--t3);border:1px solid var(--b1)}.fl{display:block;font-size:11px;font-weight:600;letter-spacing:1px;text-transform:uppercase;color:var(--t3);margin-bottom:7px}.ti{background:var(--s3);border:1.5px solid var(--b2);border-radius:var(--rs);color:var(--t1);font-size:20px;font-weight:300;letter-spacing:2px;padding:12px 14px;width:100%;outline:none;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums;transition:border .2s}.ti:focus{border-color:var(--acc)}.ti::-webkit-calendar-picker-indicator{filter:invert(1) opacity(.3)}.sel{background:var(--s3);border:1.5px solid var(--b2);border-radius:var(--rs);color:var(--t1);font-size:13px;padding:11px 12px;width:100%;outline:none;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;transition:border .2s}.sel:focus{border-color:var(--acc)}.asel{background:var(--s2);border:1.5px solid var(--b2);border-radius:var(--rs);color:var(--t1);font-size:14px;padding:13px 40px 13px 16px;width:100%;outline:none;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%23555570' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 14px center}.tog{position:relative;display:inline-block;width:50px;height:30px;flex-shrink:0}.tog input{opacity:0;width:0;height:0}.tslider{position:absolute;cursor:pointer;inset:0;background:var(--s3);border-radius:30px;border:1px solid var(--b2);transition:.25s}.tslider:before{position:absolute;content:"";height:22px;width:22px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.25s;box-shadow:0 1px 4px rgba(0,0,0,.4)}input:checked+.tslider{background:var(--acc);border-color:var(--acc)}input:checked+.tslider:before{transform:translateX(20px)}.editor{background:var(--s1);border:1px solid var(--b1);border-radius:var(--r);padding:20px;margin-bottom:10px}.edh{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}.edt{font-size:15px;font-weight:500}.eds{font-size:12px;color:var(--t3)}.frow{display:flex;gap:12px;margin-bottom:16px}.f{flex:1}.pad{padding:18px 18px 0}.padb{padding:16px 18px 0}.center{text-align:center}.mxauto{max-width:180px;margin:0 auto}.mb10{margin-bottom:10px}.mb16{margin-bottom:16px}.btn-p{width:100%;padding:15px;background:var(--acc);color:#fff;border:none;border-radius:var(--rs);font-size:15px;font-weight:500;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;transition:opacity .15s,transform .1s;margin-top:4px}.btn-p:active{opacity:.8;transform:scale(.99)}.btn-p:disabled{opacity:.4;cursor:default}.btn-g{width:100%;padding:14px;background:transparent;color:var(--red);border:1px solid rgba(255,69,58,.2);border-radius:var(--rs);font-size:14px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin-top:10px;transition:background .15s}.btn-g:active{background:rgba(255,69,58,.08)}.btn-s{width:100%;padding:14px;background:var(--s2);color:var(--t2);border:1px solid var(--b1);border-radius:var(--rs);font-size:14px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin-top:10px;transition:background .15s}.btn-s:active{background:var(--s3)}.toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--s2);border:1px solid var(--b2);border-radius:20px;padding:10px 20px;font-size:13px;color:var(--t2);transition:transform .3s cubic-bezier(.34,1.56,.64,1),opacity .3s;opacity:0;pointer-events:none;white-space:nowrap;z-index:200}.toast.show{transform:translateX(-50%) translateY(0);opacity:1}.ring-ov{position:fixed;inset:0;z-index:100;background:rgba(10,10,15,.92);backdrop-filter:blur(20px);display:flex;align-items:center;justify-content:center;animation:fi .3s ease}@keyframes fi{from{opacity:0}to{opacity:1}}.ring-modal{width:calc(100% - 40px);max-width:360px;background:var(--s1);border:1px solid var(--b2);border-radius:28px;padding:36px 28px 28px;text-align:center;animation:su .35s cubic-bezier(.34,1.56,.64,1)}@keyframes su{from{transform:translateY(40px) scale(.95);opacity:0}to{transform:none;opacity:1}}.ring-icon{font-size:48px;margin-bottom:16px;display:block;animation:ra 1s ease-in-out infinite}@keyframes ra{0%,100%{transform:rotate(-12deg)}50%{transform:rotate(12deg)}}.ring-type{font-size:11px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:var(--t3);margin-bottom:8px}.ring-time{font-size:52px;font-weight:200;letter-spacing:-2px;font-variant-numeric:tabular-nums;margin-bottom:4px}.ring-desc{font-size:13px;color:var(--t3);margin-bottom:10px}.ring-clap{font-size:11px;color:var(--t3);margin-bottom:28px;background:var(--s2);border-radius:8px;padding:8px 14px;border:1px solid var(--b1);display:inline-block}.ring-acts{display:flex;gap:10px}.r-dis{flex:1;padding:16px;background:var(--s2);color:var(--t1);border:1px solid var(--b2);border-radius:14px;font-size:15px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;cursor:pointer;transition:background .15s}.r-dis:active{background:var(--s3)}.r-snz{flex:1;padding:16px;background:var(--acc);color:#fff;border:none;border-radius:14px;font-size:15px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;cursor:pointer;transition:opacity .15s}.r-snz:active{opacity:.8}.hidden{display:none}</style></head><body><div class="ring-ov hidden" id="ringOv"><div class="ring-modal"><span class="ring-icon" id="ringIcon">⏰</span><div class="ring-type" id="ringType">Alarm</div><div class="ring-time" id="ringTime">00:00</div><div class="ring-desc" id="ringDesc"></div><div class="ring-clap" id="ringClap">👏 ×3 dismiss</div><div class="ring-acts"><button class="r-dis" onclick="apiPost('/api/dismiss')">Dismiss</button><button class="r-snz hidden" id="snzBtn" onclick="apiPost('/api/snooze')">Snooze</button></div></div></div><div class="toast" id="toast"></div><div class="hdr"><div class="clock"><span id="clockH">--</span><span style="opacity:.3">:</span><span id="clockM">--</span><span class="clock-period" id="clockP">--</span></div><div class="sync-pill"><span class="dot" id="syncDot"></span><span id="syncTxt">Checking...</span></div></div><div class="wrap"><div class="sec">Sleep Schedule</div><div class="sgrid"><div class="scard scard-sleep"><span class="scard-icon">🌙</span><div class="scard-title">Bedtime</div><div class="scard-time" id="sh-disp">--:--</div><div class="sbadge boff" id="sh-badge">Off</div></div><div class="scard scard-wake"><span class="scard-icon">☀️</span><div class="scard-title">Wake Up</div><div class="scard-time" id="wh-disp">--:--</div><div class="sbadge boff" id="wh-badge">Off</div></div></div><div class="card"><div class="pad center mb16"><label class="fl">🌙 &nbsp;Bedtime</label><input class="ti mxauto mb10" style="display:block" type="time" id="sleeptime" oninput="markUserActive();updateCycleBox()"><select class="sel mxauto" id="sleepringtone"></select></div><div class="crow"><span class="crow-label">Enable Bedtime</span><label class="tog"><input type="checkbox" id="sleepenabled"><span class="tslider"></span></label></div><div style="height:1px;background:var(--b1);margin:0 18px"></div><div class="padb center mb16"><label class="fl">☀️ &nbsp;Wake Up</label><input class="ti mxauto mb10" style="display:block" type="time" id="waketime" oninput="markUserActive()"><select class="sel mxauto mb10" id="wakeringtone"></select><div style="max-width:180px;margin:0 auto"><label class="fl" style="margin-top:10px">Snooze</label><input class="ti" type="number" id="wakeSnooze" min="0" max="15" placeholder="0–15 min"style="font-size:16px;max-width:180px;display:block;margin:0 auto"></div></div><div class="crow"><span class="crow-label">Enable Wake Up</span><label class="tog"><input type="checkbox" id="wakeenabled"><span class="tslider"></span></label></div><div id="cycleBox" style="display:none;padding:14px 18px;border-top:1px solid var(--b1)"><div class="fl" style="margin-bottom:10px">💤 Recommended Wake Times</div><div style="font-size:12px;color:var(--t3);margin-bottom:10px">Based on 90-min sleep cycles + 14 min to fall asleep</div><div id="cycleList" style="display:flex;flex-wrap:wrap;gap:8px"></div></div></div><button class="btn-p" onclick="saveSchedule()">Save Schedule</button><div class="sec">Alarms</div><div class="card" style="padding:14px 16px"><label class="fl">Select Alarm</label><select class="asel" id="alarmSel" onchange="loadAlarmEditor(true)"></select></div><div class="card" id="activeStrip"></div><div class="editor"><div class="edh"><div><div class="edt" id="edTitle">Alarm 1</div><div class="eds" id="edSub"></div></div><label class="tog"><input type="checkbox" id="aEnabled"><span class="tslider"></span></label></div><div style="margin-bottom:16px;text-align:center"><label class="fl">Time</label><input class="ti" type="time" id="aTime" style="max-width:180px;display:block;margin:0 auto"></div><div class="frow"><div class="f"><label class="fl">Ringtone</label><select class="sel" id="aRingtone"></select></div><div class="f"><label class="fl">Snooze</label><select class="sel" id="aSnooze"><option value="0">Off</option><option value="5">5 min</option><option value="10">10 min</option><option value="15">15 min</option></select></div></div></div><button class="btn-p" onclick="saveAlarm()">Save Alarm</button><button class="btn-g" onclick="disableAll()">Disable All Alarms</button></div><script>const RT=["Heartbeat","Double Beep","Triple Beep","SOS","Fast Pulse","Slow Pulse","Rising Urgency","Doorbell"];let state={};let currentAlarm=0;let userActive=false;let userActiveTimer=null;function markUserActive(){userActive=true;clearTimeout(userActiveTimer);userActiveTimer=setTimeout(()=>{userActive=false;},10000);}window.onload=()=>{['aRingtone','sleepringtone','wakeringtone'].forEach(id=>{const s=document.getElementById(id);RT.forEach((n,i)=>s.innerHTML+=`<option value="${i}">${n}</option>`);});const as=document.getElementById('alarmSel');for(let i=0;i<10;i++)as.innerHTML+=`<option value="${i}">Alarm ${i+1}</option>`;document.querySelectorAll('input,select,button').forEach(el=>{el.addEventListener('mousedown',markUserActive);el.addEventListener('touchstart',markUserActive);el.addEventListener('focus',markUserActive);el.addEventListener('change',markUserActive);});fetchState();setInterval(fetchState,5000);};function fetchState(){fetch('/api/state').then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(s=>{state=s;applyState();}).catch(e=>{console.error('fetchState failed:',e);});}function applyState(){const h=state.hour,m=state.min;const h12=h%12||12;document.getElementById('clockH').textContent=String(h12).padStart(2,'0');document.getElementById('clockM').textContent=String(m).padStart(2,'0');document.getElementById('clockP').textContent=h<12?'AM':'PM';const sd=document.getElementById('syncDot');sd.className='dot '+(state.synced?'dot-g':'dot-x');document.getElementById('syncTxt').textContent=state.synced?'NTP synced':'No sync';document.getElementById('sh-disp').textContent=fmt(state.schedule.sleepHour,state.schedule.sleepMin);document.getElementById('wh-disp').textContent=fmt(state.schedule.wakeHour,state.schedule.wakeMin);setBadge('sh-badge',state.schedule.sleepOn);setBadge('wh-badge',state.schedule.wakeOn);if(!userActive){document.getElementById('sleeptime').value=fmt(state.schedule.sleepHour,state.schedule.sleepMin);document.getElementById('waketime').value=fmt(state.schedule.wakeHour,state.schedule.wakeMin);document.getElementById('sleepenabled').checked=state.schedule.sleepOn;document.getElementById('wakeenabled').checked=state.schedule.wakeOn;document.getElementById('sleepringtone').value=state.schedule.sleepRt;document.getElementById('wakeringtone').value=state.schedule.wakeRt;document.getElementById('wakeSnooze').value=state.schedule.wakeSn||0;}const as=document.getElementById('alarmSel');state.alarms.forEach((a,i)=>{as.options[i].text=`Alarm ${i+1}· ${fmt(a.hour,a.min)}— ${a.on ? 'On' :'Off'}`;});const strip=document.getElementById('activeStrip');strip.innerHTML='';let any=false;state.alarms.forEach((a,i)=>{if(!a.on)return;any=true;strip.innerHTML+=`<div class="crow"><div><div class="crow-label">${fmt(a.hour,a.min)}</div><div class="crow-sub">Alarm ${i+1}· ${RT[a.rt]}</div></div><span class="sbadge bon">On</span></div>`;});if(!any)strip.innerHTML='<div class="crow"><div class="crow-sub" style="padding:4px 0">No alarms active</div></div>';loadAlarmEditor();const ov=document.getElementById('ringOv');if(state.ringing){ov.classList.remove('hidden');const ri=state.ringIdx;let icon='⏰',type='',time='',desc='',canSnooze=false,snoozeMin=0;if(ri===-1){icon='🌙';type='Bedtime';time=fmt(state.schedule.sleepHour,state.schedule.sleepMin);desc='Time to wind down';}else if(ri===-2){icon='☀️';type='Wake Up';time=fmt(state.schedule.wakeHour,state.schedule.wakeMin);desc='Good morning';canSnooze=(state.schedule.wakeSn>0);snoozeMin=state.schedule.wakeSn||0;}else{const a=state.alarms[ri];icon='⏰';type=`Alarm ${ri+1}`;time=fmt(a.hour,a.min);desc=RT[a.rt];canSnooze=(a.snooze>0);snoozeMin=a.snooze;}document.getElementById('ringIcon').textContent=icon;document.getElementById('ringType').textContent=type;document.getElementById('ringTime').textContent=time;document.getElementById('ringDesc').textContent=desc;const cb=document.getElementById('ringClap');cb.textContent=canSnooze?'👏 ×3 dismiss · 👏 ×5 snooze':'👏 ×3 dismiss';const sb=document.getElementById('snzBtn');if(canSnooze){sb.classList.remove('hidden');sb.textContent=`Snooze ${snoozeMin}m`;}else sb.classList.add('hidden');}else{ov.classList.add('hidden');}}function loadAlarmEditor(force){const i=parseInt(document.getElementById('alarmSel').value);currentAlarm=i;if(!state.alarms)return;const a=state.alarms[i];document.getElementById('edTitle').textContent=`Alarm ${i+1}`;document.getElementById('edSub').textContent=RT[a.rt];if(force||!userActive){document.getElementById('aEnabled').checked=a.on;document.getElementById('aTime').value=fmt(a.hour,a.min);document.getElementById('aRingtone').value=a.rt;document.getElementById('aSnooze').value=a.snooze;}}function fmt(h,m){return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');}function setBadge(id,on){const el=document.getElementById(id);el.textContent=on?'Active':'Off';el.className='sbadge '+(on?'bon':'boff');}function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function apiPost(url,body={}){return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json()).then(r=>{if(r.ok)fetchState();return r;});}function calcSleepCycles(sleepTimeStr){if(!sleepTimeStr)return[];const h=parseInt(sleepTimeStr);const m=parseInt(sleepTimeStr.split(':')[1]);const sleepMins=h*60+m+14;const cycles=[];for(let c=6;c>=3;c--){const wakeTotal=(sleepMins+c*90)%(24*60);const wh=Math.floor(wakeTotal/60);const wm=wakeTotal%60;cycles.push({h:wh,m:wm,cycles:c});}return cycles;}function updateCycleBox(){const t=document.getElementById('sleeptime').value;const box=document.getElementById('cycleBox');const list=document.getElementById('cycleList');if(!t){box.style.display='none';return;}const cycles=calcSleepCycles(t);if(!cycles.length){box.style.display='none';return;}box.style.display='block';list.innerHTML=cycles.map(c=>`<button onclick="useCycleTime(${c.h},${c.m})" style="background:var(--s2);border:1px solid var(--b2);border-radius:10px;padding:8px 12px;color:var(--t1);cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:13px;transition:background .15s"><div style="font-size:16px;font-weight:300;font-variant-numeric:tabular-nums">${String(c.h).padStart(2,'0')}:${String(c.m).padStart(2,'0')}</div><div style="font-size:10px;color:var(--t3);margin-top:2px">${c.cycles}cycles</div></button>`).join('');}function useCycleTime(h,m){markUserActive();document.getElementById('waketime').value=String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');}function saveSchedule(){const t1=document.getElementById('sleeptime').value;const t2=document.getElementById('waketime').value;if(!t1||!t2){showToast('Please set both times');return;}const rawSnooze=parseInt(document.getElementById('wakeSnooze').value)||0;const snooze=Math.min(15,Math.max(0,rawSnooze));const btn=event.target;btn.disabled=true;btn.textContent='Saving...';apiPost('/api/schedule',{sleepH:parseInt(t1),sleepM:parseInt(t1.split(':')[1]),sleepOn:document.getElementById('sleepenabled').checked,sleepRt:parseInt(document.getElementById('sleepringtone').value),wakeH:parseInt(t2),wakeM:parseInt(t2.split(':')[1]),wakeOn:document.getElementById('wakeenabled').checked,wakeRt:parseInt(document.getElementById('wakeringtone').value),wakeSn:snooze}).then(()=>{showToast('Schedule saved');btn.disabled=false;btn.textContent='Save Schedule';});}function saveAlarm(){const t=document.getElementById('aTime').value;if(!t){showToast('Please set a time');return;}const btn=event.target;btn.disabled=true;btn.textContent='Saving...';apiPost('/api/alarm',{idx:currentAlarm,hour:parseInt(t),min:parseInt(t.split(':')[1]),on:document.getElementById('aEnabled').checked,snooze:parseInt(document.getElementById('aSnooze').value),ringtone:parseInt(document.getElementById('aRingtone').value)}).then(()=>{showToast('Alarm saved');btn.disabled=false;btn.textContent='Save Alarm';});}function disableAll(){if(!confirm('Disable all 10 alarms?'))return;apiPost('/api/disableall').then(()=>showToast('All alarms disabled'));}</script></body></html>)=====";
 
 // ════════════════════════════════════════════════════════
 //  JSON API HELPERS
@@ -869,7 +379,7 @@ bool jsonBool(const String& json, const char* key) {
 
 void handleRoot() {
   // ETag prevents re-download if browser already has the page
-  const char* etag = "\"v1\"";
+  const char* etag = "\"v2\"";
   if (server.header("If-None-Match") == etag) {
     server.send(304);
     return;
@@ -883,8 +393,8 @@ void handleRoot() {
   const char* p = HTML_PAGE;
   size_t remaining = len;
   while (remaining > 0) {
-    size_t chunk = remaining > 1024 ? 1024 : remaining;
-    char buf[1025];
+    size_t chunk = remaining > 2048 ? 2048 : remaining;
+    char buf[2049];
     memcpy_P(buf, p, chunk);
     buf[chunk] = 0;
     server.sendContent(buf, chunk);
@@ -906,7 +416,7 @@ void handleState() {
     "\"synced\":%s,\"ringing\":%s,\"ringIdx\":%d,"
     "\"schedule\":{"
       "\"sleepHour\":%d,\"sleepMin\":%d,\"sleepOn\":%s,\"sleepRt\":%d,"
-      "\"wakeHour\":%d,\"wakeMin\":%d,\"wakeOn\":%s,\"wakeRt\":%d"
+      "\"wakeHour\":%d,\"wakeMin\":%d,\"wakeOn\":%s,\"wakeRt\":%d,\"wakeSn\":%d"
     "},\"alarms\":[",
     curHour, curMin, curSec,
     timeSynced?"true":"false",
@@ -915,7 +425,8 @@ void handleState() {
     schedule.sleepHour, schedule.sleepMinute,
     schedule.sleepEnabled?"true":"false", schedule.sleepRingtone,
     schedule.wakeHour, schedule.wakeMinute,
-    schedule.wakeEnabled?"true":"false", schedule.wakeRingtone
+    schedule.wakeEnabled?"true":"false", schedule.wakeRingtone,
+    schedule.wakeSnooze
   );
   for (int i=0; i<MAX_ALARMS; i++) {
     pos += snprintf(j+pos, sizeof(j)-pos,
@@ -963,6 +474,7 @@ void handleSaveSchedule() {
   schedule.wakeMinute    = constrain(jsonInt(body,"wakeM"),   0, 59);
   schedule.wakeEnabled   = jsonBool(body,"wakeOn");
   schedule.wakeRingtone  = constrain(jsonInt(body,"wakeRt"),  0, NUM_RINGTONES-1);
+  schedule.wakeSnooze    = constrain(jsonInt(body,"wakeSn"),  0, 15);
   server.send(200, "application/json", "{\"ok\":true}");
   server.client().flush();
   pendingSaveSchedule = true;
